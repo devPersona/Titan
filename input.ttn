@@ -1,0 +1,28 @@
+@:native("ttn::trace") extern function traceStr(i:String):Void;
+@:native("ttn::trace") extern function traceInt(i:Int):Void;
+@:native("malloc")     extern function malloc(size:Int):Ptr<Void>;
+@:native("free")	   extern function free(ptr:Ptr<Void>):Void;
+@:native("sizeof")     extern function sizeof(T:Int):Int;
+@:native("int")		   extern var int_t:Int;
+@:native("float")	   extern var float_t:Int;
+
+
+function print_array(arr:Int*, size:Int):Void size == 0 ? return : { traceInt(*arr); print_array(arr + 1, size - 1); }
+
+function make_array(size:Int):Int* {
+	var mem:Int* = malloc(size * sizeof(int_t));
+	function fill(i:Int):Void {
+		if (i == size) return;
+		mem[i] = i;
+		fill(i + 1);
+	}
+	fill(0);
+	return mem;
+}
+
+function main():Void {
+	var size = 10;
+	var arr = make_array(size);
+	print_array(arr, size);
+	free(arr);
+}

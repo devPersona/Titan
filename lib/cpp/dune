@@ -1,0 +1,3 @@
+(library
+ (name cpp)
+ (libraries core))

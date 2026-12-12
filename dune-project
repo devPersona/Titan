@@ -1,26 +1,22 @@
-(lang dune 3.22)
+(lang dune 3.25)
 
 (name Titan)
 
 (generate_opam_files true)
 
 (source
- (github username/reponame))
+ (github devPersona/Titan))
 
-(authors "Author Name <author@example.com>")
+(authors "Sam")
 
-(maintainers "Maintainer Name <maintainer@example.com>")
+(maintainers "Sam")
 
 (license LICENSE)
 
-(documentation https://url/to/documentation)
-
 (package
  (name Titan)
- (synopsis "A short synopsis")
- (description "A longer description")
- (depends ocaml)
- (tags
-  ("add topics" "to describe" your project)))
+ (version 0.1)
+ (description "A Haxe inspired coding language")
+ (depends ocaml))
 
 ; See the complete stanza docs at https://dune.readthedocs.io/en/stable/reference/dune-project/index.html

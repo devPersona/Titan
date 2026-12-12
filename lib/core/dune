@@ -1,3 +1,4 @@
 (library
  (name core)
+ (modules pos span file loc attr ast err symbols token id prim)
  (wrapped false))

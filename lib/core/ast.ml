@@ -1,323 +1,180 @@
-type pos  = int (* byte offset *)
-type span = { s_pos: pos; e_pos: pos } 
-
-and err_kind = 
-| Err_list       of err_kind list
-| Syntax_err     of err_kind 
-| Err_in_file    of err_kind * string
-| Err_at         of err_kind * span * pos list
-| Msg            of string
-| File_not_found of string
-| Missing        of string
-| Expected       of string
-| Invalid        of string
-| Redef          of string
-| Redef_type     of string
-| Redef_param    of string
-| Undefined      of string
-| Undefined_type of string
+type pos = int
 
 
-exception Err of err_kind
 
-type basic =
-| Int    of int
-| Float  of float
-| Bool   of bool
-| String of string
+type lit = 
+| LInt    of int
+| LFloat  of float
+| LBool   of bool
+| LString of string
 
 type op =
-| Add    (* +   *)
-| Sub    (* -   *)
-| Mul    (* *   *)
-| Div    (* /   *)
-| Asg    (* =   *)
-| AAdd   (* +=  *)
-| ASub   (* -=  *)
-| AMul   (* *=  *)
-| ADiv   (* /=  *)
-| Eq     (* ==  *)
-| Neq    (* !=  *)
-| Gt     (* >   *)
-| Ge     (* >=  *)
-| Lt     (* <   *)
-| Le     (* <=  *)
-| LInc   (* ++  *)
-| LDec   (* --  *)
-| RInc   (*  ++ *)
-| RDec   (*  -- *)
-| Not    (* !   *)
-| And    (* &&  *)
-| Or     (* ||  *)
-| Xor    (* ^   *)
-| Amp    (* &   *)
-| Pip    (* |   *)
-| Mod    (* %   *)
-| New    (* new *)
+| Asg   (* =  *)
+| Add   (* +  *)
+| Sub   (* -  *)
+| Mul   (* *  *)
+| Div   (* /  *)
+| Mod   (* %  *)
+| Not   (* !  *)
+| Eq    (* == *)
+| Neq   (* != *)
+| Gt    (* >  *)
+| Lt    (* <  *)
+| Ge    (* >= *)
+| Le    (* <= *)
+| BAnd  (* &  *)
+| And   (* && *)
+| BOr   (* |  *)
+| Or    (* || *)
 
+type kw =
+| Var    (* var      *)
+| Func   (* function *)
+| Ret    (* return   *)
+| True   (* true     *)
+| False  (* false    *)
+| If     (* if       *)
+| Else   (* else     *)
+| Extern (* extern   *)
 
 type punc =
-| Dot      (* .  *)
-| CC       (* .. *)
-| Col      (* :  *)
-| Comma    (* ,  *)
-| SemiCol  (* ;  *)
-| QMark    (* ?  *)
 | LParen   (* (  *)
 | RParen   (* )  *)
-| LBrace   (* {  *)
-| RBrace   (* }  *)
 | LBracket (* [  *)
 | RBracket (* ]  *)
+| LBrace   (* {  *)
+| RBrace   (* }  *)
+| Comma    (* ,  *)
+| Col      (* :  *)
+| SemiCol  (* ;  *)
 | RArrow   (* -> *)
+| QMark    (* ?  *)
+| At       (* @  *)
 | AtCol    (* @: *)
-
-type kw = 
-| KwVar    
-| KwFunc   
-| KwRet    
-| KwIf     
-| KwElse   
-| KwClass  
-| KwAlias
-| KwPublic 
-| KwPrivate
-| KwStatic 
-| KwInline 
-| KwExtern 
-| KwImport 
-| KwTrace  
+| Pip      (* |  *)
 
 type token_def =
-| Basic   of basic
-| Op      of op
-| Punc    of punc
-| Kw      of kw
-| Ident   of string
-| Comment of string
 | EOF
+| Lit   of lit
+| Op    of op
+| Kw    of kw
+| Punc  of punc
+| Ident of string
 
-type token = token_def * span
-
-
-type lexer_ctx = {
-  filename:   string;
-  source:     string;
-  newlines: pos list;
-  mutable index: pos;
-}
+type token = token_def * Span.t
 
 
 
-type path = string list
-type placed_name = { name: string; span: span }
+type name = { name: string; span: Span.t }
 
+type t =
+| TName    of name
+| TGeneric of name * t list
+| TTuple   of t list
+| TFunc    of t * t
+| TID      of Id.t * (Id.t * t) list
+| TUnit
+| TUnknown
 
-
-
-type t = 
-| TName     of string * span          (* unresolved                  *)
-| TNamed    of placed_name * t        (* a:T                         *)
-| TDefault  of t * expr               (* T = expr                    *)
-| TTuple    of t list                 (* (A, B)                      *)
-| TGeneric  of t * generic_arg   list (* A<B>                        *)
-| TPoly     of t * generic_param list (* generic type declaration    *)
-| TFunc     of t * t                  (* A->B                        *)
-| TUnit                               (* for empty tuples '()'       *)
-| TUnknown                            (* uninferred type             *)
-| TID       of t_id                   (* resolved type               *)
-| TAmb      of t_id list              (* ambiguous overload          *)
-| TType     of t_id
-| TApplied  of t_id * generic_arg_def list
-| TBound    of t_id * generic_arg list * (t_id * t) list
-
-
-
-and expr = { expr: expr_def; mods: modifier list; span: span }
 and expr_def =
 | EEmpty
-| ELit     of basic
-| EVar     of string
-| EThis
-| EBinOp   of expr * op   * expr
-| ELUnOp   of op   * expr
-| ERUnOp   of expr * op
-| EArray   of expr list
-| ETuple   of expr list
-| EIf      of expr * expr * expr
-| ECall    of expr * expr
-| EField   of expr * expr
-| EIndex   of expr * expr
-| EGeneric of expr * generic_arg list
-| EAddress of expr
-| ENew     of expr
-| EDecl    of placed_name * t * expr
-| ELambda  of param_info list * t * expr
-| EReturn  of expr
-| EPoly    of expr * generic_param list
-| EType    of t
-| EBlock   of stmt list
-| ETrace   of expr
+| ELit    of lit
+| EVar    of string
+| EBinOp  of expr * op * expr
+| ELUnOp  of op * expr
+| ERUnOp  of expr * op
+| EIf     of expr * expr * expr
+| ETuple  of expr list
+| EArray  of expr list
+| ECall   of expr * expr
+| EIndex  of expr * expr list
+| EDecl   of name * t * expr
+| ELambda of param list * t * expr
+| EBlock  of stmt list
+| EReturn of expr
+| EType   of t
+| EID     of Id.t
+| EDeclID of Id.t * t * expr
 
-and param_info = { name: placed_name; typ: t; metadata: modifier list; span: span }
+and param_def =
+| PName of name * t
+| PID   of Id.t * t
+and param = { param: param_def; span: Span.t }
 
-and t_id = int
-and generic_param = { param: generic_param_def; metadata: modifier list; span: span }
-and generic_param_def =
-| GPName       of placed_name
-| GPConst      of placed_name * t
-| GPType       of t
-| GPTypename   of t_id
-| GPGeneric    of generic_param * generic_param list
-| GPTuple      of generic_param list
-| GPFunc       of generic_param * generic_param
-and generic_arg = { arg: generic_arg_def; metadata: modifier list; span: span }
-and generic_arg_def = 
-| GAType of t
-| GAExpr of expr
-| GAAmb  of t * expr (* ambiguous generic argument, e.g. `x<T>`, T can be either a type or an expression depending on context *)
-| GAVal  of value
+and expr = { expr: expr_def; span: Span.t; attrs: attr list }
 
-and value =
-| VNone
-| VInt   of int
-| VChar  of char
-| VBool  of bool
-| VTuple of value list
-| VArray of value list
-
-and modifier = { modifier: modifier_def; span: span }
-and modifier_def =
-| MPublic
-| MPrivate
-| MStatic
-| MInline
-| MExtern
-(* metadata *)
-| MMeta   of string *  meta_arg meta_arg_span list             (* unchecked metadata                                                              *)
-| MSet    of string    meta_arg_span                           (* setter referencing a field,                         on class methods            *)
-| MGet    of string    meta_arg_span                           (* getter referencing a field,                         on class methods            *)
-| MProp   of meta_prop meta_arg_span * meta_prop meta_arg_span (* (get, set) field property,                          on class fields             *)
-| MOp     of meta_op   meta_arg_span                           (* operation overload,                                 on class methods            *)
-| MConst                                                       (* marks a variable as constant,                       on declarations             *)
-| MHide                                                        (* hides variable from IDE auto-complete,              on all declarations         *)
-| MCopy                                                        (* creates a copy of any expression,                   on expressions              *)
-| MUsing  of string    meta_arg_span list                      (* specifies existing symbols at generic declarations, on item declarations        *)
-and meta_arg = (* general unchecked metadata argument *)
-| MAExpr of expr
-| MAOp   of op
-and meta_prop =
-| MPDefault (* default                   *)
-| MPGet     (* getter                    *)
-| MPSet     (* setter                    *)
-| MPNull    (* only set/get inside class *)
-| MPNever   (* never set/get             *)
-and meta_op =
-| MOExpr of expr
-| MOOp   of op
-and 'v meta_arg_span = { arg: 'v; span: span }
-
-
-and stmt = { stmt: stmt_def; span: span }
 and stmt_def =
-| SExpr of expr (* why do i even have statements? *)
+| SExpr of expr
+and stmt = { stmt: stmt_def; span: Span.t }
+
+and attb_def =
+| AttrExtern
+| AttrNative of string
+| AttrGet    of Id.t
+| AttrMeta   of name * meta_arg list
+and attr = { attr: attb_def; span: Span.t }
+
+and meta_arg_def =
+| MAExpr of expr 
+and meta_arg = { arg: meta_arg_def; span: Span.t }
 
 
-type class_info = {
-  generics: generic_param list;
-  members:  class_member  list;
-}
-and class_member = { member: class_member_def; mods: modifier list; span: span; }
-and class_member_def = 
-| CMField  of class_field_info
-| CMMethod of class_method_info
-| CMNew    of class_constructor_info
-and class_field_info       = { name: placed_name; generics: generic_param list;                          typ: t; default: expr }
-and class_method_info      = { name: placed_name; generics: generic_param list; params: param_info list; typ: t; body:    expr }
-and class_constructor_info = {                                                  params: param_info list;         body:    expr }
+type item_def = (* IType later *)
+| IVar  of name * t * expr
+| IFunc of name * param list * t * expr
+type item = { item: item_def; span: Span.t; id: Id.t; attrs: attr list }
 
-
-type alias_info = { target: t; generics: generic_param list; }
-
-type decl_info = { name: placed_name; decl: decl_def }
-and decl_def =
-| DClass of class_info
-| DAlias of alias_info
-
-type item = { item: item_def; mods: modifier list; span: span }
-and item_def = 
-| IDecl of decl_info
-| IStmt of stmt
-
-type import = {
-  path: path;
-  span: span
-}
-type module_ = {
-  name:           path;
-  imports: import list;
-  items:   item   list;
-  newlines: pos   list;
+type modul = {
+  file:      File.t;
+  name: string list;
+  items:  item list;
+  entry:       bool;
+  main:        Id.t;
 }
 
 
 
+type conv =
+| ConvStatic of Id.t
+| ConvMethod of Id.t
+| ConvTuple  of conv list
+| ConvBuiltin
+| ConvNone
 
+type texpr_def =
+| TEEmpty
+| TELit     of lit
+| TEID      of Id.t
+| TEBinOp   of texpr * op * texpr
+| TELUnOp   of op * texpr
+| TERUnOp   of texpr * op
+| TEIf      of texpr * texpr * texpr
+| TETuple   of texpr list
+| TECall    of texpr * texpr
+| TEIndex   of texpr * texpr list
+| TEDeclID  of Id.t * t * texpr
+| TELambda  of tparam list * t * texpr
+| TEBlock   of tstmt list
+| TEReturn  of texpr
+| TEType    of t
+| TEConv    of texpr * conv
+and texpr = { texpr: texpr_def; typ: t; span: Span.t }
 
+and tparam = { id: Id.t; typ: t; span: Span.t }
 
+and tstmt_def = 
+| TSExpr of texpr
+and tstmt = { tstmt: tstmt_def; typ: t; span: Span.t }
 
+type titem_def =
+| TIVar  of Id.t               * t * texpr
+| TIFunc of Id.t * tparam list * t * texpr
+and titem = { titem: titem_def; span: Span.t }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-type parser_ctx = {
-  tbl: (path, module_) Hashtbl.t;
-  dir:                    string;
-  curr:                   string;
-  newlines:             pos list;
-  mutable pos_s:             pos; (* start of position *)
-  mutable pos_e:             pos; (* end   of position *)
-  mutable allow_gt:         bool; (* allow '>' to be treated as a binary operator, used for generic args *)
-  mutable errors:  err_kind list;
-}
-
-
-type t_sig = {
-  id:                   t_id;
-  name:               string;
-  m_path:               path;
-  decl_span:            span;
-  params: generic_param list;
-  mutable kind:   t_sig_kind;
-}
-and t_sig_kind = 
-| TSKClass
-| TSKAlias of t
-| TSKParam of param_sig_kind 
-and param_sig_kind = 
-| PSKTypename 
-| PSKGeneric of param_view list
-and param_view =
-| PVConst
-| PVType
-type resolve_env = { mutable vars: string list; parent: resolve_env option }
-type resolve_ctx = {
-  modules: (path,    module_) Hashtbl.t;
-  types:   (t_id,      t_sig) Hashtbl.t;
-  decls:   (path, t_sig list) Hashtbl.t;
-  mutable local:             t_sig list;
-  mutable curr:                 module_;
-  mutable env:              resolve_env;
-  mutable field_access:            bool;
-  mutable errors:         err_kind list;
+type tmodule = {
+  file:        File.t;
+  name:   string list;
+  items:   titem list;
+  entry:         bool;
+  main:          Id.t;
 }

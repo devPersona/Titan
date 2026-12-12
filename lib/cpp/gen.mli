@@ -1,0 +1,1 @@
+val emit: CppAst.modul -> unit
