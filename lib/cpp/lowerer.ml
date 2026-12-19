@@ -43,7 +43,7 @@ let mangle (attrs:Symbols.symbol_attrs) output =
 
 let  name_of (info: Symbols. var_info) ctx =
   let name = mangle info.attrs info.output in
-  let ns   = if info.loc.file.id <> ctx.m then Filename.chop_extension info.loc.file.name ^ "::" else "" in
+  let ns   = if info.loc = None then "" else if (Option.get info.loc).file.id <> ctx.m then Filename.chop_extension (Option.get info.loc).file.name ^ "::" else "" in
   ns ^ name
 let tname_of (info: Symbols.type_info) ctx =
   mangle info.attrs info.output
@@ -87,6 +87,7 @@ let wrapper_lambda arg ret name =
       params = [{ name; typ = CppTRef (CppTRef CppTAuto) }];
       body = [CppSReturn ret];
     },
+    [],
     [arg]
   )
 
@@ -115,27 +116,29 @@ let rec lower_type t ctx =
 
 let rec lower_expr e ctx =
   match e.texpr with
-  | TEEmpty               -> wrap_expr CppEEmpty     ctx, []
-  | TELit              l  -> wrap_expr (CppELit l)   ctx, []
-  | TEID              id  -> lower_var   id          ctx
-  | TEBinOp  (e1, op, e2) -> lower_binop e1 op e2    ctx
-  | TELUnOp  (    op,  e) -> lower_lunop    op e     ctx
-  | TEIf     (c,   t,  e) -> lower_if    c  t  e     ctx
-  | TETuple  es           -> lower_tuple es e.typ    ctx
-  | TECall   (t,   a    ) -> lower_call     t  a     ctx
-  | TEIndex  (t,   i    ) -> lower_index    t  i     ctx
-  | TEDeclID (id,  t,  v) -> lower_decl  id t  v     ctx
-  | TELambda (p,   t,  b) -> lower_lambda p t  b     ctx
-  | TEBlock  stmts        -> lower_block    stmts    ctx
-  | TEReturn e            -> lower_return   e        ctx
-  | TEConv   (expr, c)    -> lower_conv expr c e.typ ctx
-  | _                     -> assert false
+  | TEEmpty                -> wrap_expr CppEEmpty     ctx, []
+  | TELit               l  -> wrap_expr (CppELit l)   ctx, []
+  | TEID               id  -> lower_var   id          ctx
+  | TEBinOp   (e1, op, e2) -> lower_binop e1 op e2    ctx
+  | TELUnOp   (    op,  e) -> lower_lunop    op e     ctx
+  | TEIf      (c,   t,  e) -> lower_if    c  t  e     ctx
+  | TEWhile   (c,       b) -> lower_while c  b        ctx
+  | TETuple   es           -> lower_tuple es e.typ    ctx
+  | TECall    (t,   a    ) -> lower_call     t  a     ctx
+  | TEGeneric (t,   a    ) -> lower_generic  t  a     ctx
+  | TEIndex   (t,   i    ) -> lower_index    t  i     ctx
+  | TEDeclID  (id,  t,  v) -> lower_decl  id t  v     ctx
+  | TELambda  (p,   t,  b) -> lower_lambda p t  b     ctx
+  | TEBlock   stmts        -> lower_block    stmts    ctx
+  | TEReturn  e            -> lower_return   e        ctx
+  | TEConv    (expr, c)    -> lower_conv expr c e.typ ctx
+  | TERUnOp _ | TEType _ -> assert false
 
 and lower_var id ctx =
   let var_info = Hashtbl.find ctx.symbols.vars id in
   if var_info.attrs.getter <> Id.none then
     let call_info = Hashtbl.find ctx.symbols.vars var_info.attrs.getter in
-    wrap_expr (CppECall (CppEVar (name_of call_info ctx), [])) ctx, []
+    wrap_expr (CppECall (CppEVar (name_of call_info ctx), [], [])) ctx, []
   else
     wrap_expr (CppEVar (name_of var_info ctx)) ctx, []
 
@@ -168,6 +171,14 @@ and lower_if c t e ctx =
     let e = if etop = [] then get_stmt e else CppSBlock (etop @ [(get_stmt e)]) in
     LowerStmt (CppSIf  (get_expr c, t, e)), ctop
 
+and lower_while c b ctx =
+  let res = ss_space ExprSpace ctx in
+  let c, ctop = lower_expr c ctx in
+  res();
+  let b, btop = lower_expr b ctx in
+  let b = if btop = [] then get_expr_stmt b else CppSBlock (btop @ [(get_expr_stmt b)]) in
+  LowerStmt (CppSWhile (get_expr c, b)), ctop
+
 and lower_tuple exprs t ctx =
   let res = ss_space ExprSpace ctx in
   let exprs, top = lower_many lower_expr exprs ctx in
@@ -176,22 +187,38 @@ and lower_tuple exprs t ctx =
 and lower_call t a ctx =
   let res        = ss_space ExprSpace ctx in
   let args_t     = match t.typ with TFunc (a, _) -> (match a with TTuple types -> types | _ -> [a]) | _ -> assert false in
-  let t,    ttop = lower_expr t ctx in
+  let generics, (t, ttop) =
+    match t.texpr with
+    | TEGeneric (t, g) -> List.map (fun (_, a) -> lower_type a ctx) g, lower_expr t ctx
+    | _                -> [], lower_expr t ctx
+  in
   let args, atop = lower_expr a ctx in
   match get_expr args, args_t with
   | CppETuple ([e], _), [_] ->                (* single argument *)
-    res(); wrap_expr (CppECall (get_stmt_expr t, [e])) ctx, ttop @ atop
+    res(); wrap_expr (CppECall (get_stmt_expr t, generics, [e])) ctx, ttop @ atop
   | CppETuple ([_], _), _ ->                  (* single applied argument *)
     let name = "__t" in
     let gets = List.mapi (fun i _ -> CppETupleAcc (CppEVar name, i)) args_t in
-    let lambda = wrapper_lambda (get_expr args) (CppETuple (gets, lower_type (TTuple args_t) ctx)) name in
+    let lambda = wrapper_lambda (get_expr args) (CppECall (get_expr t, generics, gets)) name in
     res(); wrap_expr lambda ctx, ttop @ atop
   | CppETuple (exprs, _), [TTuple types] ->   (* multi arguments single tuple param *)
-    res(); wrap_expr (CppECall (get_stmt_expr t, [CppETuple (exprs, lower_type (TTuple types) ctx)])) ctx, ttop @ atop
+    res(); wrap_expr (CppECall (get_stmt_expr t, generics, [CppETuple (exprs, lower_type (TTuple types) ctx)])) ctx, ttop @ atop
   | CppETuple (exprs, _), _ ->                (* multi argument *)
-    res(); wrap_expr (CppECall (get_stmt_expr t, exprs)) ctx, ttop @ atop
+    res(); wrap_expr (CppECall (get_stmt_expr t, generics, exprs)) ctx, ttop @ atop
   | a, _ ->
-    res(); wrap_expr (CppECall (get_stmt_expr t, [a])) ctx, ttop @ atop
+    res(); wrap_expr (CppECall (get_stmt_expr t, generics, [a])) ctx, ttop @ atop
+
+and lower_generic_args a ctx = 
+  List.map (fun (_, a) -> lower_type a ctx) a
+
+and lower_generic t a ctx =
+  match t.texpr with
+  | TEID id when id = Prim.sizeof_id -> wrap_expr (CppESizeOf (lower_generic_args a ctx |> List.hd)) ctx, []
+  | TEID id ->
+    let var_info = Hashtbl.find ctx.symbols.vars id in
+    let call_info = Hashtbl.find ctx.symbols.vars var_info.attrs.getter in
+    wrap_expr (CppECall (CppEVar (name_of call_info ctx), lower_generic_args a ctx, [])) ctx, []
+  | _       -> assert false
 
 and lower_index t i ctx =
   let res = ss_space ExprSpace ctx in
@@ -258,7 +285,7 @@ and lower_return old ctx =
 
 and lower_conv e c t ctx =
   match e.typ, c, t with
-  | t1, ConvBuiltin, t2 when t1 = Prim.ptr_t Prim.void_t ->
+  | t1, ConvBuiltin, t2 when t1 = Prim.ptr_wrap Prim.void_t ->
     let res = ss_space ExprSpace ctx in
     let e, top = lower_expr e ctx in 
     res(); wrap_expr (CppERCast (lower_type t2 ctx, get_expr e)) ctx, top
@@ -297,6 +324,11 @@ and lower_tuple_conv e convs t ctx =
   res(); wrap_expr (wrapper_lambda (get_expr e) (CppETuple (gets, lower_type t ctx)) name) ctx, top
 
 
+let lower_generic_param p ctx =
+  match p with
+  | GPTypename id -> CppGPTypename (get_tname id ctx)
+  | GPName     _  -> assert false
+
 let lower_item i ctx =
   match i.titem with
   | TIVar (id, t, v) ->
@@ -304,7 +336,12 @@ let lower_item i ctx =
     let v, top = lower_expr v ctx in
     CppIVar { name = get_name id ctx; typ = lower_type t ctx; value = get_expr v; }
   | TIFunc (id, p, t, b) ->
-    let ret = match t with TFunc (_, r) -> lower_type r ctx | _ -> assert false in
+    let generics, ret =
+      match t with
+      | TPoly (p, (TFunc (_, r))) -> map lower_generic_param p ctx, lower_type r ctx
+      | TFunc (_, r)              -> [], lower_type r ctx
+      | _ -> assert false
+    in
     let p = map lower_param p ctx in
     ctx.space <- StmtSpace;
     let b, top = lower_expr b ctx in
@@ -312,16 +349,16 @@ let lower_item i ctx =
       match get_stmt b with
       | CppSBlock stmts -> top @ stmts
       | b               -> top @ [b]
-    in CppIFunc { name = get_name id ctx; ret; params = p; body = b }
+    in CppIFunc { name = get_name id ctx; ret; generics; params = p; body = b }
 
 let get_main id ctx =
-  let main = { name = "main"; ret = CppTName "int"; params = []; body = [CppSReturn (CppELit (LInt 0))] } in
+  let main = { name = "main"; ret = CppTName "int"; generics = []; params = []; body = [CppSReturn (CppELit (LInt 0))] } in
   if id = Id.none then CppIFunc main else
   let info = Hashtbl.find ctx.symbols.vars id in
     match info.typ with
     | TFunc (_, r) -> 
-      if r = Prim.int_t then CppIFunc { main with body = [CppSReturn (CppECall (CppEVar (name_of info ctx), []))] }
-      else CppIFunc { main with body = [CppSExpr (CppECall (CppEVar (name_of info ctx), [])); CppSReturn (CppELit (LInt 0))] }
+      if r = Prim.int_t then CppIFunc { main with body = [CppSReturn (CppECall (CppEVar (name_of info ctx), [], []))] }
+      else CppIFunc { main with body = [CppSExpr (CppECall (CppEVar (name_of info ctx), [], [])); CppSReturn (CppELit (LInt 0))] }
     | _ -> assert false
   
 

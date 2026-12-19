@@ -2,6 +2,18 @@
 #include <iostream>
 #include <utility>
 
+#define TTN_GET(i, tup) \
+	ttn::get<i>(tup)
+#define TTN_WRAPPER(arg, name, ret) \
+	[&](auto&& name) -> decltype(auto) { return ret; }(arg)
+#define TTN_ARGS1(t) 		   	   TTN_GET(0, t)
+#define TTN_ARGS2(t) TTN_ARGS1(t), TTN_GET(1, t)
+#define TTN_ARGS3(t) TTN_ARGS2(t), TTN_GET(2, t)
+#define TTN_ARGS4(t) TTN_ARGS3(t), TTN_GET(3, t)
+#define TTN_ARGS5(t) TTN_ARGS4(t), TTN_GET(4, t)
+#define TTN_ARGS6(t) TTN_ARGS5(t), TTN_GET(5, t)
+#define TTN_APPLY(n, func, tup) TTN_WRAPPER(tup, _ttn_t, func(TTN_ARGS##n(_ttn_t)))
+
 namespace ttn {
 
 	template<typename ...T>
@@ -28,16 +40,7 @@ namespace ttn {
 	}
 	template <typename T> string stringOf(const T* p) {
 		static constexpr char hex[] = "0123456789abcdef";
-		if (!p) return "(null)";
-
-		auto val = reinterpret_cast<uintptr_t>(p);
-		string digits;
-		while (val > 0) {
-			digits.push_back(hex[val & 0xF]);
-			val >>= 4;
-		}
-		std::reverse(digits.begin(), digits.end());
-		return "0x" + digits;
+		return "(null)";
 	}
 	template<typename ...T> string stringOf     (const tuple<T...>& t) { return string("(") + stringOfTuple(t); }
 	template<typename ...T> string stringOfTuple(const tuple<T...>& t) { return stringOf(t.v) + ", " + stringOfTuple(t.rest); }

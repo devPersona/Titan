@@ -99,7 +99,7 @@ and emit_expr e ctx =
   | CppETri    (c,  t,  e ) -> (emit_expr c ctx ^ " ? " ^ emit_expr t ctx ^ " : " ^ emit_expr e ctx)
   | CppETuple  ([x],     _) -> wrap_paren (emit_expr x ctx)
   | CppETuple  (exprs,   t) -> emit_type t ctx ^ wrap_brace   (concat emit_expr exprs ctx)
-  | CppECall   (t,       a) -> emit_expr t ctx ^ wrap_paren   (concat emit_expr a     ctx)
+  | CppECall   (t,  g,   a) -> emit_expr t ctx ^ (if g <> [] then wrap_abracket (concat emit_type g ctx) else "") ^ wrap_paren (concat emit_expr a ctx)
   | CppEIndex  (t,       i) -> emit_expr t ctx ^ wrap_bracket (concat emit_expr i     ctx)
   | CppELambda info         -> emit_lambda info ctx
   | CppEBlock  stmts        -> wrap_paren (emit_block stmts ctx)
@@ -108,7 +108,7 @@ and emit_expr e ctx =
   | CppERCast  (t, e)       -> "reinterpret_cast" ^ wrap_abracket (emit_type t ctx) ^ wrap_paren (emit_expr e ctx)
   | CppEReturn (e, t)       -> "return" ^ (if e <> CppEEmpty then emit_space ^ emit_expr e ctx else "") ^ "; " ^ never ^ wrap_abracket (emit_type t ctx) ^ wrap_paren "" ^ ";" |> wrap_brace |> wrap_paren
   | CppETupleAcc (t, n)     -> tuple_access ^ wrap_abracket (string_of_int n) ^ wrap_paren (emit_expr t ctx)
-
+  | CppESizeOf t            -> "sizeof" ^ wrap_paren (emit_type t ctx)
 
 
 and emit_decl typ name ctx =
@@ -143,6 +143,7 @@ and emit_stmt s ctx =
   | CppSReturn    e    -> "return" ^ (if e <> CppEEmpty then emit_space ^ emit_expr e ctx else "") ^ ";"
   | CppSDecl   info    -> emit_decl info.typ info.name ctx ^ (match info.value with | CppEEmpty -> "" | _ -> " = " ^ emit_expr info.value ctx) ^ ";"
   | CppSBlock stmts    -> emit_block stmts ctx
+  | CppSWhile (c, b)   -> "while " ^ wrap_paren (emit_expr c ctx) ^ emit_space ^ emit_stmt b ctx
 
 and emit_if c t e ctx =
   "if " ^ wrap_paren (emit_expr c ctx) ^ emit_space ^ emit_stmt t ctx ^
@@ -150,11 +151,20 @@ and emit_if c t e ctx =
   | CppSExpr CppEEmpty -> ""
   | _                  -> " else " ^ emit_stmt e ctx
 
-and emit_item i ctx =
+let emit_template params =
+  if params = [] then "" else
+  let rec loop p acc =
+    match p with
+    | [] -> "template" ^ wrap_abracket (String.concat ", " (List.rev acc))
+    | CppGPTypename name :: rest -> loop rest (("typename " ^ name) :: acc)
+  in loop params []
+
+let emit_item i ctx =
   match i with
   | CppIVar { name; typ; value } ->
     emit_decl typ name ctx ^ (match value with | CppEEmpty -> "" | _ -> " = " ^ emit_expr value ctx) ^ ";"
-  | CppIFunc { name; ret; params; body } ->
+  | CppIFunc { name; ret; generics; params; body } ->
+    emit_template generics ^ (if generics <> [] then emit_nl else "") ^
     emit_decl ret name ctx ^ wrap_paren (concat emit_param params ctx) ^ emit_space ^ emit_block body ctx
 
 let emit_include header ctx =
@@ -162,7 +172,7 @@ let emit_include header ctx =
 let emit_includes headers ctx =
   out (concat_with "\n" emit_include (ttn_header :: headers) ctx) ctx
 
-let emit_protype ret name params ctx =
+let out_protype ret name params ctx =
   out (emit_decl ret name ctx) ctx;
   out (wrap_paren (concat emit_param params ctx)) ctx;
   out ";" ctx
@@ -172,8 +182,10 @@ let emit_prototypes items ctx =
     match i with
     | [] -> ()
     | CppIVar _ :: rest -> loop rest
-    | CppIFunc { name; ret; params; _ } :: rest ->
-      emit_protype ret name params ctx;
+    | CppIFunc { name; ret; generics; params; _ } :: rest ->
+      out (emit_template generics) ctx;
+      if generics <> [] then out_space ctx;
+      out_protype ret name params ctx;
       out_nl ctx;
       loop rest
   in loop items

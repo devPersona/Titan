@@ -46,6 +46,29 @@ let is_num c =
   | _        -> false
 
 
+let consume_comment chars ctx =
+  let buf = Buffer.create 8 in
+  let start = consume_span_by ctx 2 in
+  let res = ss_pos ctx in
+  let rec loop chars =
+    match chars with
+    | []           -> (Comment (Buffer.contents buf), Span.join start (res())), []
+    | '\n' :: rest -> (Comment (Buffer.contents buf), Span.join start (res())), rest
+    | head :: rest -> inc_ctx ctx; Buffer.add_char buf head; loop rest
+  in loop chars
+
+let consume_comment_block chars ctx =
+  let buf = Buffer.create 8 in
+  let start = consume_span_by ctx 2 in
+  let res = ss_pos ctx in
+  let rec loop chars =
+    match chars with
+    | []                  -> (Comment (Buffer.contents buf), Span.join start (res())), []
+    | '*'  :: '/' :: rest -> (Comment (Buffer.contents buf), Span.join start (res())), rest
+    | head        :: rest -> inc_ctx ctx; Buffer.add_char buf head; loop rest
+  in loop chars
+
+
 (** Consume an identifier and match it for keyword, returns a token for either one *)
 let consume_ident chars ctx =
   let buf = Buffer.create 8 in
@@ -114,14 +137,16 @@ let tokenize file =
   let ctx = { file; idx = 0 } in
   let rec loop chars acc =
     match chars with
-    | []                           -> ((EOF, Span.of_pos ctx.idx) :: acc) |> List.rev
-    | c    :: rest when is_op    c -> let token = (Op   (find_op   c), consume_span ctx) in loop rest (token :: acc)
-    | c    :: rest when is_punc  c -> let token = (Punc (find_punc c), consume_span ctx) in loop rest (token :: acc)
-    | c    :: rest when is_alpha c -> let token, rest = consume_ident chars ctx in loop rest (token :: acc)
-    | c    :: rest when is_num   c -> let token, rest = consume_num   chars ctx in loop rest (token :: acc)
-    | c    :: rest when is_wc    c -> inc_ctx ctx; loop rest acc
-    | '"'  :: rest                 -> let token, rest = consume_str   rest  ctx in loop rest (token :: acc)
-    | c    :: rest                 -> Err.fail_in (Msg ("Unrecognized token '" ^ (String.of_char c) ^ "'")) (Loc.make  ctx.file (Span.of_pos ctx.idx))
+    | []                                  -> ((EOF, Span.of_pos ctx.idx) :: acc) |> List.rev
+    | '/'  :: '/' :: rest                 -> let token, rest = consume_comment        rest ctx  in loop rest (token :: acc)
+    | '/'  :: '*' :: rest                 -> let token, rest = consume_comment_block  rest ctx  in loop rest (token :: acc)
+    | c           :: rest when is_op    c -> let token = (Op   (find_op   c), consume_span ctx) in loop rest (token :: acc)
+    | c           :: rest when is_punc  c -> let token = (Punc (find_punc c), consume_span ctx) in loop rest (token :: acc)
+    | c           :: rest when is_alpha c -> let token, rest = consume_ident         chars ctx  in loop rest (token :: acc)
+    | c           :: rest when is_num   c -> let token, rest = consume_num           chars ctx  in loop rest (token :: acc)
+    | '"'         :: rest                 -> let token, rest = consume_str           rest  ctx  in loop rest (token :: acc)
+    | c           :: rest when is_wc    c -> inc_ctx ctx; loop rest acc
+    | c           :: rest                 -> Err.fail_in (Msg ("Unrecognized token '" ^ (String.of_char c) ^ "'")) (Loc.make  ctx.file (Span.of_pos ctx.idx))
   in 
   let tokens = loop (file.source |> String.to_seq |> List.of_seq) [] |> merge in
   tokens

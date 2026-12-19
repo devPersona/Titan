@@ -49,6 +49,7 @@ let kw_str_list = [
   (False,  "false"   );
   (If,     "if"      );
   (Else,   "else"    );
+  (While,  "while"   );
   (Extern, "extern"  );
 ]
 

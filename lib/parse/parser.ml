@@ -43,6 +43,7 @@ let rec needs_semicol expr =
   | EBlock  _         -> false
   | EBinOp  (_, _, e) -> needs_semicol e
   | EIf     (_, t, e) -> needs_semicol (if e.expr = EEmpty then t else e)
+  | EWhile  (_,    b) -> needs_semicol b 
   | EDecl   (_, _, v) -> needs_semicol v
   | ELambda (_, _, b) -> needs_semicol b
   | EReturn e         -> needs_semicol e
@@ -60,10 +61,15 @@ let assert_semicol expr tokens ctx =
 let expr_start (t, _) =
   match t with
   | Lit _ | Ident _
-  | Punc LParen | Punc RParen
-  | Kw Func | Kw Ret | Kw Var
-  | Op Not | Op Mul | Op BAnd -> true
-  | _                         -> false
+  | Punc LParen 
+  | Kw Func | Kw Ret | Kw Var | Kw While
+  | Op Not | Op Mul | Op BAnd            -> true
+  | _                                    -> false
+
+let valid_generic_args ((t, _) as token) =
+  match t with
+  | Punc LParen -> true
+  | _           -> not (expr_start token)
 
 
 
@@ -224,10 +230,13 @@ and parse_prefix tokens ctx =
 
 and parse_postfix tokens ctx = 
   let left, rest = parse_primary tokens ctx in
-  match rest with
-  | (Punc   LParen, _) :: rest -> parse_call  left rest ctx
-  | (Punc LBracket, _) :: rest -> parse_index left rest ctx
-  | _                          -> left, rest
+  let rec loop t left =
+    match t with
+    | (Op         Lt, _) :: rest -> let e, rest = parse_generic_opt left rest ctx in if e = None then left, t else loop rest (Option.get e)
+    | (Punc   LParen, _) :: rest -> let e, rest = parse_call        left rest ctx in loop rest e
+    | (Punc LBracket, _) :: rest -> let e, rest = parse_index       left rest ctx in loop rest e
+    | _                          -> left, t
+  in loop rest left
 
 and parse_primary tokens ctx =
   match tokens with
@@ -240,14 +249,65 @@ and parse_primary tokens ctx =
   | (Kw       Func, s) :: rest -> let prim, rest = parse_lambda rest   ctx in { prim with span = Span.join s prim.span }, rest
   | (Kw        Ret, s) :: rest -> let prim, rest = parse_ret    rest s ctx in { prim with span = Span.join s prim.span }, rest
   | (Kw         If, s) :: rest -> let prim, rest = parse_if     rest   ctx in { prim with span = Span.join s prim.span }, rest
+  | (Kw      While, s) :: rest -> let prim, rest = parse_while  rest   ctx in { prim with span = Span.join s prim.span }, rest
   | (_,             s) :: rest -> fail (Expected "expression") s ctx
   | _                          -> assert false
 
+
+and parse_generic_arg_opt tokens ctx =
+  match tokens with
+  | ((Op Gt | Punc Comma), s) :: rest -> fail (Expected "type argument") s ctx
+  | _                  ->
+    let a = try Some (parse_type tokens ctx) with Err.Error _ -> None in
+    match a with
+    | Some (t, rest) -> Some (Id.none, t), rest
+    | None           -> None, tokens
+
+and parse_generic_arg tokens ctx =
+  match parse_generic_arg_opt tokens ctx with
+  | Some a, rest -> a, rest
+  | None,   _    -> fail (Expected "type parameter") (curr_span tokens) ctx
+
+and parse_generic_args_opt tokens ctx =
+  let rec loop t acc =
+    match t with
+    | (Punc Comma, _) :: rest -> let a, rest = parse_generic_arg_opt rest ctx in if a = None then None, t else loop rest ((Option.get a) :: acc)
+    | (Op      Gt, s) :: rest -> Some (List.rev acc, s), rest
+    | _                       -> None, t
+  in
+  let args, rest =
+    match parse_generic_arg_opt tokens ctx with
+    | Some a, rest -> loop rest [a]
+    | None, tokens -> None, tokens
+  in if args = None then None, tokens else 
+  if not (valid_generic_args (curr_token rest)) then None, tokens else
+  let args, s = Option.get args in
+  ctx.span <- s; Some args, rest
+
+and parse_generic_opt left tokens ctx =
+match parse_generic_args_opt tokens ctx with
+| Some a, rest -> Some (pack_expr (EGeneric (left, a)) (span_join left.span ctx)), rest
+| None, _      -> None, tokens
 
 and parse_call target tokens ctx =
   match tokens with
   | (Punc RParen, s) :: rest -> pack_expr (ECall (target, pack_expr EEmpty (Span.join target.span s))) (Span.join target.span s), rest
   | _                        -> let args, rest = parse_tuple tokens ctx in pack_expr (ECall (target, args)) (Span.join target.span args.span), rest
+
+and parse_generic target tokens ctx =
+  match tokens with
+  | (Op Gt, s) :: rest -> fail (Msg "Empty type arguments are not allowed") s ctx
+  | _               ->
+    let first, rest = parse_type tokens ctx in
+    let rec loop t acc =
+      match t with
+      | (Op      Gt, s) :: rest -> ctx.span <- s; List.rev acc, rest
+      | (Punc Comma, _) :: rest -> let typ, rest = parse_type rest ctx in loop rest ((Id.none, typ) :: acc)
+      | (_,          s) :: rest -> fail (Msg "Expected , or _") s ctx
+      | _                       -> assert false
+    in
+    let args, rest = loop rest [(Id.none, first)] in
+    pack_expr (EGeneric (target, args)) (span_join target.span ctx), rest
 
 and parse_index target tokens ctx =
   let arr, rest = parse_array tokens ctx in
@@ -293,15 +353,17 @@ and parse_block tokens ctx:expr * token list =
   in loop tokens []
 
 and parse_decl tokens ctx:expr * token list =
-  let name,  rest = parse_name tokens ctx in
-  let t,     rest = get_type   rest   ctx in
-  let value, rest = get_asg    rest   ctx in
+  let name,   rest = parse_name       tokens ctx in
+  let params, rest = get_generic_params rest ctx in
+  let t,      rest = get_type           rest ctx in
+  let value,  rest = get_asg            rest ctx in
   let s =
-    match t, value.expr with
-    | TUnknown, EEmpty -> name.span
-    | _,        EEmpty -> ctx.span
-    | _, _             -> value.span
+    match t, params, value.expr with
+    | TUnknown, [], EEmpty -> name.span
+    | _,         _, EEmpty -> ctx.span
+    | _,         _, _      -> value.span
   in
+  let t = if params = [] then t else TPoly (params, t) in
   pack_expr (EDecl (name, t, value)) s, rest
 
 and parse_lambda tokens ctx:expr * token list =
@@ -335,6 +397,19 @@ and parse_if tokens ctx:expr * token list =
     pack_expr (EIf (c, t, e)) e.span, rest
   | _ -> fail (Expected "')'") (Span.stop c.span) ctx
 
+and parse_while tokens ctx:expr * token list =
+  match tokens with
+  | (Punc LParen, _) :: rest ->
+    let c, rest = parse_expr rest ctx in begin
+      match rest with
+      | (Punc RParen, _) :: rest -> let b, rest = parse_expr rest ctx in pack_expr (EWhile (c, b)) b.span, rest
+      | (_,           s) :: _    -> fail (Expected "'('") s ctx
+      | _                        -> assert false
+    end
+  | (_,           s) :: _    -> fail (Expected "'('") s ctx
+  | _                        -> assert false
+  
+
 and parse_func tokens ctx =
   let name,   rest = parse_name ~err:(Err.Expected "function name") tokens ctx in
   let lambda, rest = parse_lambda_body rest ctx in
@@ -347,7 +422,7 @@ and parse_lambda_body tokens ctx =
     let span = ctx.span in
     let params, rest = parse_params tokens ctx in
     let ret,    rest = get_type     rest   ctx in
-    Err.assert_in (ret <> TUnknown) (Missing "function return type") (Loc.make ctx.file (Span.stop ctx.span));
+    (* Err.assert_in (ret <> TUnknown) (Missing "function return type") (Loc.make ctx.file (Span.stop ctx.span)); *)
     let body, rest = 
       match rest with
       | (Punc SemiCol, _) :: _ -> pack_expr EEmpty ctx.span, rest
@@ -406,6 +481,24 @@ and get_asg tokens ctx =
   | (Op Asg, _) :: rest -> parse_expr rest ctx
   | _                   -> pack_expr EEmpty (Span.of_pos ctx.span.e), tokens
 
+and get_generic_params tokens ctx =
+  match tokens with
+  | (Op Lt, _) :: rest -> 
+    let first, rest = parse_generic_param rest ctx in
+    let rec loop t acc =
+      match t with
+      | (Op      Gt, s) :: rest -> ctx.span <- s; List.rev acc, rest
+      | (Punc Comma, _) :: rest -> let param, rest = parse_generic_param rest ctx in loop rest (param :: acc)
+      | (_,          s) :: _    -> fail (Expected "'>' or ','") s ctx
+      | _                       -> assert false
+    in loop rest [first]
+  | _ -> [], tokens 
+and parse_generic_param tokens ctx = 
+  match tokens with
+  | (Ident name, _) :: _ -> let name, rest = parse_name tokens ctx in GPName name, rest
+  | (_,          s) :: _ -> fail (Expected "identifier") s ctx
+  | _                    -> assert false
+
 and get_attrs tokens ctx =
   let rec loop t acc =
     match t with
@@ -447,12 +540,16 @@ let parse_global_var tokens ctx =
   in { item = IVar (n, t, v); span = decl.span; id = Id.none; attrs = [] }, assert_semicol v rest ctx
 
 let parse_global_func tokens ctx =
-  let func, rest = parse_func tokens ctx in
-  let n, p, t, b =
-    match func.expr with
-    | (EDecl (n, _, { expr = ELambda (p, t, b) })) -> n, p, t, b
-    | _                                            -> assert false
-  in { item = IFunc (n, p, t, b); span = func.span; id = Id.none; attrs = [] }, assert_semicol b rest ctx
+  let name,   rest = parse_name tokens       ctx in
+  let params, rest = get_generic_params rest ctx in
+  let lambda, rest = parse_lambda_body  rest ctx in
+  let p, t, b =
+    match lambda.expr with
+    | ELambda (p, t, b) -> p, t, b
+    | _                 -> assert false
+  in
+  let t = if params <> [] then TPoly (params, t) else t in
+  { item = IFunc (name, p, t, b); span = lambda.span; id = Id.none; attrs = [] }, assert_semicol b rest ctx
 
 
 let parse_item tokens ctx =
@@ -473,6 +570,6 @@ let parse_module tokens entry ctx:modul =
   { file = ctx.file; name = File.to_modulename ctx.file; items; entry; main = Id.none }
 
 let parse file =
-  let tokens = Lexer.tokenize file in
+  let tokens = Lexer.tokenize file |> List.filter (function (Comment _, _) -> false | _ -> true) in
   let m = parse_module tokens true { file; span = Span.of_pos 0 } in 
   m

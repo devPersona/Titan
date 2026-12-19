@@ -12,11 +12,19 @@ type ctx = {
 
 let map func list ctx = List.map (fun i -> func i ctx) list
 
-let err_expr = TEEmpty, TUnknown
+let err_e    = TEEmpty
+let err_t    = TUnknown
+let err_expr = err_e, err_t
+let err_expr_full e = { e with texpr = err_e; typ = err_t }
 
 let is_err texpr =
   let e, t = err_expr in
   texpr.texpr = e && texpr.typ = t
+
+let rec is_unknown = function
+  | TPoly (_, TUnknown)
+  | TUnknown -> true
+  | _ -> false
 
 let push_err_raw msg ctx = ctx.errors <- msg :: ctx.errors
 let push_err msg span ctx = ctx.errors <- (Err.make_in msg (Loc.make ctx.file span) :: ctx.errors)
@@ -24,13 +32,15 @@ let push_err_ret msg span ctx = push_err msg span ctx; err_expr
 
 
 
-let has_tid t =
+let rec has_tid t =
   match t with
-  | TID _ -> true
-  | _     -> false
-let get_tid t =
+  | TID _        -> true
+  | TPoly (_, t) -> has_tid t
+  | _            -> false
+let rec get_tid t =
   match t with
   | TID (id, _) -> id
+  | TPoly (_, t) -> get_tid t
   | _           -> assert false
 let rec get_t t =
   match t with
@@ -38,24 +48,81 @@ let rec get_t t =
   | TTuple types -> TTuple (List.map get_t types)
   | TFunc (a, r) -> TFunc (get_t a, get_t r)
   | _            -> t
+let rec get_poly_base t =
+  match t with
+  | TPoly (_, t) -> get_poly_base t
+  | _            -> get_t t
 let get_tinfo_id id ctx =
   Hashtbl.find ctx.symbols.types id
 let get_tinfo t = 
   get_tinfo_id (get_tid t)
 let get_vinfo_id id ctx =
   Hashtbl.find ctx.symbols.vars id 
+let rec get_func_return t =
+  match t with
+  | TFunc (_, r) -> r
+  | TPoly (_, t) -> get_func_return t
+  | _            -> assert false
+let rec infer_func_return t r =
+  match t with
+  | TFunc (p, TUnknown) -> TFunc (p, r)
+  | TPoly (p, t)        -> TPoly (p, infer_func_return t r)
+  | _                   -> t
 
 
 
+let string_of_tparam p ctx = 
+  match p with
+  | GPTypename id -> (get_tinfo_id id ctx).name
+  | _ -> assert false
 let rec string_of_t t ctx = 
   match t with
   | TID   (id, []) -> (get_tinfo_id id ctx).name
   | TID   (id, a ) -> (get_tinfo_id id ctx).name ^ "<" ^ String.concat ", " (map string_of_t (List.map snd a) ctx) ^ ">"
   | TTuple ts      -> "(" ^ String.concat ", " (map string_of_t ts ctx) ^ ")"
   | TFunc (p, r)   -> string_of_t p ctx ^ "->" ^ string_of_t r ctx
+  | TPoly (p, t)   -> "<" ^ (String.concat ", " (List.map (fun p -> string_of_tparam p ctx) p)) ^ "> " ^ string_of_t t ctx  
   | TUnit          -> "()"
   | TUnknown       -> "Unknown"
   | _              -> assert false
+
+
+
+let rec catch_poly_t t s ctx =
+  match t with
+  | TPoly _                 -> push_err (Msg "Missing type arguments") s ctx; true
+  | TFunc (a, TPoly (_, r))
+  | TFunc (a,           r ) -> catch_poly_t a s ctx || catch_poly_t r s ctx
+  | TTuple types            -> List.fold_left (fun acc a -> acc || catch_poly_t a s ctx) false types
+  | _                       -> false
+let rec catch_void_t t s ctx =
+  match t with
+  | TID (id, [(_, a)]) when id <> Prim.ptr_id || a <> Prim.void_t -> false
+  | TID (id, args)         -> List.fold_left (fun acc (_, t) -> acc || catch_void_t t s ctx) false args
+  | TFunc (a, r)           -> catch_void_t a s ctx || (r <> Prim.void_t && catch_void_t r s ctx)
+  | TTuple types           -> List.fold_left (fun acc t -> acc || catch_void_t t s ctx) false types
+  | t when t = Prim.void_t -> push_err (Msg "Expression of type 'Void' has no value") s ctx; true
+  | _                      -> false
+let catch_all_t t s ctx =
+  let void = catch_void_t t s ctx in
+  let poly = catch_poly_t t s ctx in
+  void || poly
+
+let catch_invalid_e e ?(func = catch_all_t) ?(check_err = true) ctx =
+  (check_err && is_err e) || func e.typ e.span ctx
+
+let catch_misused_param t =
+  let rec loop ids t =
+    match t with
+    | TID    (id, _) -> List.mem id ids
+    | TTuple (types) -> List.exists (fun t -> loop ids t) types
+    | _              -> false
+  in
+  match t with
+  | TPoly (p, t) -> loop (List.map (function GPTypename id -> id | _ -> assert false) p) t
+  | _            -> false
+
+
 
 
 
@@ -90,21 +157,26 @@ let rec conv_type t1 t2 s ctx =
   | _, _ when has_tid t1 && has_tid t2 -> begin
     let t1_info = get_tinfo t1 ctx in
     let t2_info = get_tinfo t2 ctx in
-    match Hashtbl.find_opt t1_info.from t2, Hashtbl.find_opt t2_info.to_ t1 with
-    | Some _, Some _ -> err (Msg ("Ambiguous conversion from " ^ string_of_t t1 ctx ^ " to " ^ string_of_t t2 ctx))
-    | None,   None   -> should_be()
-    | Some i, None   -> of_impl i true
-    | None,   Some i -> of_impl i false
+    match best_match t1_info.from t2, best_match t2_info.to_ t1 with
+    | Some [i], None       -> of_impl i true
+    | None,   Some [i]     -> of_impl i false
+    | Some [], _|_, Some []
+    | None,   None         -> should_be()
+    | Some _, _| _, Some _ -> err (Msg ("Ambiguous conversion from " ^ string_of_t t1 ctx ^ " to " ^ string_of_t t2 ctx))
   end
   | _, _ when has_tid t1 -> begin
-    match Hashtbl.find_opt (get_tinfo t1 ctx).from t2 with
-    | Some i -> of_impl i true
-    | None   -> should_be()
+    match best_match (get_tinfo t1 ctx).from t2 with
+    | Some [i] -> of_impl i true
+    | Some []
+    | None     -> should_be()
+    | Some _   -> err (Msg ("Ambiguous conversion from " ^ string_of_t t1 ctx ^ " to " ^ string_of_t t2 ctx))
   end
   | _, _ when has_tid t2 -> begin
-    match Hashtbl.find_opt (get_tinfo t2 ctx).to_ t1 with
-    | Some i -> of_impl i false
-    | None   -> should_be()
+    match best_match (get_tinfo t1 ctx).from t2 with
+    | Some [i] -> of_impl i true
+    | Some []
+    | None     -> should_be()
+    | Some _   -> err (Msg ("Ambiguous conversion from " ^ string_of_t t2 ctx ^ " to " ^ string_of_t t1 ctx))
    end
   | _ -> should_be()
 
@@ -121,39 +193,41 @@ let rec join_type t1 t2 s ctx =
   | _, _ when has_tid t1 && has_tid t2 ->
     let t1_info = get_tinfo t1 ctx in
     let t2_info = get_tinfo t2 ctx in
-    let t1_from = Hashtbl.find_opt t1_info.from t2 in       (* t2 -> t1 *)
-    let t1_to   = Hashtbl.find_opt t1_info.to_  t2 in       (* t1 -> t2 *)
-    let t2_from = Hashtbl.find_opt t2_info.from t1 in       (* t1 -> t2 *)
-    let t2_to   = Hashtbl.find_opt t2_info.to_  t1 in begin (* t2 -> t1 *)
+    let t1_from = best_match t1_info.from t2 in       (* t2 -> t1 *)
+    let t1_to   = best_match t1_info.to_  t2 in       (* t1 -> t2 *)
+    let t2_from = best_match t2_info.from t1 in       (* t1 -> t2 *)
+    let t2_to   = best_match t2_info.to_  t1 in begin (* t2 -> t1 *)
     match t1_from, t1_to, t2_from, t2_to with
-    | None,   None,   None,   None   -> should_be()
-    | Some i, None,   None,   None   -> ok (of_impl i  true) ConvNone t1
-    | None,   Some i, None,   None   -> ok (of_impl i false) ConvNone t2
-    | None,   None,   Some i, None   -> ok ConvNone (of_impl i  true) t2
-    | None,   None,   None,   Some i -> ok ConvNone (of_impl i false) t1
-    | None,   Some _, Some _, None   -> err (Msg ("Ambiguous conversion from "    ^ string_of_t t1 ctx ^ " to "  ^ string_of_t t2 ctx))
-    | Some _, None,   None,   Some _ -> err (Msg ("Ambiguous conversion from "    ^ string_of_t t2 ctx ^ " to "  ^ string_of_t t1 ctx))
-    | _                              -> err (Msg ("Ambiguous conversion between " ^ string_of_t t1 ctx ^ " and " ^ string_of_t t2 ctx))
+    | None,     None,     None,     None     -> should_be()
+    | Some [i], None,     None,     None     -> ok (of_impl i  true) ConvNone t1
+    | None,     Some [i], None,     None     -> ok (of_impl i false) ConvNone t2
+    | None,     None,     Some [i], None     -> ok ConvNone (of_impl i  true) t2
+    | None,     None,     None,     Some [i] -> ok ConvNone (of_impl i false) t1
+    | None,     Some _,   Some _,   None     -> err (Msg ("Ambiguous conversion from "    ^ string_of_t t1 ctx ^ " to "  ^ string_of_t t2 ctx))
+    | Some _,   None,     None,     Some _   -> err (Msg ("Ambiguous conversion from "    ^ string_of_t t2 ctx ^ " to "  ^ string_of_t t1 ctx))
+    | _                                      -> err (Msg ("Ambiguous conversion between " ^ string_of_t t1 ctx ^ " and " ^ string_of_t t2 ctx))
   end
   | _, _ when has_tid t1 ->
     let t1_info = get_tinfo t1 ctx in
-    let t1_from = Hashtbl.find_opt t1_info.from t2 in       (* t2 -> t1 *)
-    let t1_to   = Hashtbl.find_opt t1_info.to_  t2 in begin (* t1 -> t2 *)
+    let t1_from = best_match t1_info.from t2 in       (* t2 -> t1 *)
+    let t1_to   = best_match t1_info.to_  t2 in begin (* t1 -> t2 *)
     match t1_from, t1_to with
-    | None,   None   -> should_be()
-    | Some i, None   -> ok (of_impl i  true) ConvNone t1
-    | None,   Some i -> ok (of_impl i false) ConvNone t2
-    | Some _, Some _ -> err (Msg ("Ambiguous conversion between " ^ string_of_t t1 ctx ^ " and " ^ string_of_t t2 ctx))
+    | None,     None     -> should_be()
+    | Some [i], None     -> ok (of_impl i  true) ConvNone t1
+    | None,     Some [i] -> ok (of_impl i false) ConvNone t2
+    | Some _,   _
+    |_,         Some _   -> err (Msg ("Ambiguous conversion between " ^ string_of_t t1 ctx ^ " and " ^ string_of_t t2 ctx))
   end
   | _, _ when has_tid t2 ->
     let t2_info = get_tinfo t2 ctx in
-    let t2_from = Hashtbl.find_opt t2_info.from t1 in       (* t2 -> t1 *)
-    let t2_to   = Hashtbl.find_opt t2_info.to_  t1 in begin (* t1 -> t2 *)
+    let t2_from = best_match t2_info.from t1 in       (* t2 -> t1 *)
+    let t2_to   = best_match t2_info.to_  t1 in begin (* t1 -> t2 *)
     match t2_from, t2_to with
-    | None,   None   -> should_be()
-    | Some i, None   -> ok (of_impl i  true) ConvNone t2
-    | None,   Some i -> ok (of_impl i false) ConvNone t1
-    | Some _, Some _ -> err (Msg ("Ambiguous conversion between " ^ string_of_t t1 ctx ^ " and " ^ string_of_t t2 ctx))
+    | None,     None     -> should_be()
+    | Some [i], None     -> ok (of_impl i  true) ConvNone t2
+    | None,     Some [i] -> ok (of_impl i false) ConvNone t1
+    | Some _,   _
+    | _,        Some _   -> err (Msg ("Ambiguous conversion between " ^ string_of_t t1 ctx ^ " and " ^ string_of_t t2 ctx))
   end
   | TTuple ts1, TTuple ts2 when List.compare_lengths ts1 ts2 = 0 ->
     let res = List.map2 (fun t1 t2 -> join_type t1 t2 s ctx) ts1 ts2 in
@@ -178,79 +252,86 @@ let rec is_lvalue e =
   | _                -> false
 
 
-let bind_generics args_map args =
-  let fold acc (id, t) = 
+and bind_generics_t args_map t =
+  let rec loop t =
     match t with
-    | TID (i, []) when i = id -> ((i, List.assoc id args_map) :: acc)
-    | _ -> acc
+    | TID (id, _) when List.exists (fun (i, _) -> i = id) args_map -> List.assoc id args_map
+    | TID (id, args) ->
+      let bound = List.map (fun (id, t) -> (id, bind_generics_t args_map t)) args in
+      TID (id, bound)
+    | TTuple types -> TTuple (List.map loop types)
+    | TFunc (p, r) -> TFunc (loop p, loop r)
+    | TPoly (a, t) -> TPoly (a, loop t)
+    | _ -> t
+  in loop t
+
+let bind_generics_from types t =
+  let rec loop ts acc =
+    match ts with
+    | [] -> acc
+    | head :: tail ->
+      match head with
+      | TID (id, args) -> acc @ args
+      | TTuple types   -> loop types acc
+      | TFunc (p, r)   -> loop [r] (loop [p] acc)
+      | _              -> assert false
   in
-  args |> List.fold_left fold [] |> List.rev
+  bind_generics_t (loop types []) t
 
-let bind_generic_types args_map t ctx =
-  let rec bind t =
-    match t with
-    | TID (id, []) when (get_tinfo_id id ctx).kind = TKParam
-                     -> bind_generics args_map [(id, TID (id, []))] |> List.hd |> snd
-    | TID (id, [])   -> t
-    | TID (id, args) -> TID (id, bind_generics args_map args)
-    | TTuple types   -> TTuple (List.map bind types)
-    | TFunc (a, r)   -> TFunc (bind a, bind r)
-    | _              -> assert false
-  in bind t
 
-let bind_generic_types_opt t1 t2 ctx =
-  if not (has_tid t1) then t2 else
-  match t1 with
-  | TID (_, []) -> t2
-  | TID (_, a ) -> bind_generic_types a t2 ctx
-  | _           -> assert false
-
-let bind_generic_types_many ts t ctx =
-  let fold acc t = 
-    if not (has_tid t) then acc else
-    match t with
-    | TID (_, []) -> acc
-    | TID (_, a ) -> a :: acc
-    | _           -> acc
-  in 
-  match List.fold_left fold [] ts with
-  | [] -> t
-  | args_map -> bind_generic_types (args_map |> List.rev |> List.flatten) t ctx
+let rec check_type t =
+  match t with
+  | TID   (id, _ ) when id = Prim.ptr_id -> t
+  | _ when t = Prim.void_t -> err_t
+  | _ when t = TUnit       -> err_t
+  | TID (_, args)          -> let args = List.map (fun (_, t) -> check_type t) args in if List.mem err_t args then err_t else t
+  | TTuple types -> let types = List.map check_type types in if List.mem err_t types then err_t else t
+  | TFunc (p, r) -> begin
+    let allowed t = t = Prim.void_t || t = TUnit in
+    match p, r with
+    | _, _ when allowed p && allowed r -> t
+    | _, _ when allowed p -> let r = check_type r in if r = err_t then err_t else t
+    | _, _ when allowed r -> let p = check_type p in if p = err_t then err_t else t
+    | _                   -> let p, r = check_type p, check_type r in if p = err_t || r = err_t then err_t else t
+  end
+  | _ -> t
 
 
 let rec typecheck_expr (e:expr) ctx =
   let s = e.span in
   let texpr, typ = 
     match e.expr with
-    | EEmpty               -> TEEmpty, TUnit
-    | ELit     l           -> TELit l, typeof_lit l
-    | EID      id          -> typecheck_var   e id       ctx
-    | EBinOp  (e1, op, e2) -> typecheck_binop e e1 op e2 ctx
-    | ELUnOp  (    op, e ) -> typecheck_lunop      op e  ctx
-    | ERUnOp  (e1, op    ) -> typecheck_runop   e  op    ctx
-    | EIf     (c,  t,  e ) -> typecheck_if c t e         ctx
-    | ETuple   exprs       -> typecheck_tuple exprs      ctx
-    | ECall   (t, a)       -> typecheck_call  t a         ctx
-    | EIndex  (t, i)       -> typecheck_index t i        ctx
-    | EDeclID (id, t, v)   -> typecheck_decl s id t v    ctx
-    | ELambda (p, t,  b)   -> typecheck_lambda p  t b    ctx
-    | EBlock  stmts        -> typecheck_block  stmts     ctx
-    | EReturn r            -> typecheck_ret    r e.span  ctx
-    | EType   t            -> TEType t, TUnit
-    | _                    -> assert false
+    | EEmpty                -> TEEmpty, TUnit
+    | ELit      l           -> TELit l, typeof_lit l
+    | EID       id          -> typecheck_var   e id       ctx
+    | EBinOp   (e1, op, e2) -> typecheck_binop e e1 op e2 ctx
+    | ELUnOp   (    op, e ) -> typecheck_lunop      op e  ctx
+    | ERUnOp   (e1, op    ) -> typecheck_runop   e  op    ctx
+    | EIf      (c,  t,  e ) -> typecheck_if c t e         ctx
+    | EWhile   (c,  b     ) -> typecheck_while c b        ctx
+    | ETuple    exprs       -> typecheck_tuple exprs      ctx
+    | ECall    (t, a)       -> typecheck_call    t a      ctx
+    | EGeneric (t, a)       -> typecheck_generic t a      ctx
+    | EIndex   (t, i)       -> typecheck_index   t i      ctx
+    | EDeclID  (id, t, v)   -> typecheck_decl s id t v    ctx
+    | ELambda  (p, t,  b)   -> typecheck_lambda p  t b    ctx
+    | EBlock   stmts        -> typecheck_block  stmts     ctx
+    | EReturn  r            -> typecheck_ret    r e.span  ctx
+    | EType    t            -> TEType t, TUnit
+    | EVar _ | EArray _ | EDecl _ -> assert false
   in { texpr; typ; span = s }
 
 and typecheck_var e id ctx =
   match ctx.decl with
   | Some i when i = id -> push_err_ret (Msg "Variable used recursively without type hint") e.span ctx
-  | _                  -> TEID id, (get_vinfo_id id ctx).typ
+  | _                  -> let t = (get_vinfo_id id ctx).typ in if t = err_t then err_expr else TEID id, t
 
 and typecheck_binop e e1 op e2 ctx =
-  let e1 = typecheck_expr e1 ctx in
-  let e2 = typecheck_expr e2 ctx in
-  if e1.typ = Prim.void_t then push_err_ret (Msg "Void in operation") e1.span ctx else
-  if e2.typ = Prim.void_t then push_err_ret (Msg "Void in operation") e2.span ctx else
-  if is_err e1 || is_err e2 then err_expr else
+  let e1   = typecheck_expr  e1 ctx in
+  let e2   = typecheck_expr  e2 ctx in
+  let err1 = catch_invalid_e e1 ctx in
+  let err2 = catch_invalid_e e2 ctx in
+  if err1 || err2 then err_expr else
   if e1.typ = TUnknown then push_err_ret (Msg "Cannot infer type") e1.span ctx else
   if e2.typ = TUnknown then push_err_ret (Msg "Cannot infer type") e2.span ctx else
   let invalid() = push_err_ret (Msg ("Operator '" ^ Token.string_of_op op ^ "' does not apply to " ^ string_of_t e1.typ ctx ^ " and " ^ string_of_t e2.typ ctx)) e.span ctx in
@@ -260,11 +341,13 @@ and typecheck_binop e e1 op e2 ctx =
     if not (has_tid e1.typ) then invalid() else
     let t_info = get_tinfo e1.typ ctx in
     let fallback t = 
-      match Hashtbl.find_opt t_info.ops (op, t) with
-      | None   -> invalid()
-      | Some o ->
+      match best_op_match t_info.ops op t with
+      | None  
+      | Some [] -> invalid()
+      | Some (_ :: _ :: _) -> push_err_ret (Msg ("Ambiguous operation '" ^ Token.string_of_op op ^ "' between " ^ string_of_t e1.typ ctx ^ " and " ^ string_of_t e2.typ ctx)) e.span ctx
+      | Some [o] ->
         match o.impl with
-        | ImplBuiltin   -> TEBinOp (e1, op, e2), bind_generic_types_many [e1.typ; e2.typ] o.res ctx
+        | ImplBuiltin   -> TEBinOp (e1, op, e2), bind_generics_from [e1.typ; e2.typ] o.res
         | ImplMethod id -> assert false
     in
     match e1.typ, e2.typ with
@@ -283,80 +366,134 @@ and typecheck_asg e1 op e2 ctx =
   | Ok    c   -> TEBinOp (e1, op, to_conv e2 c e1.typ), e1.typ
 
 and typecheck_lunop op e ctx =
+  let e = typecheck_expr e ctx in
+  if catch_invalid_e e ctx then err_expr else
   match op with
   | BAnd -> typecheck_addr e ctx
   | _    ->
-    let e = typecheck_expr e ctx in
-    if e.typ = Prim.void_t then push_err_ret (Msg "Void in operation") e.span ctx else
-    if is_err e then err_expr else
     let invalid() = push_err_ret (Msg ("Operator '" ^ Token.string_of_op op ^ "' does not apply to " ^ string_of_t e.typ ctx)) e.span ctx in
     if not (has_tid e.typ) then invalid() else
     let t_info = get_tinfo e.typ ctx in
-    match Hashtbl.find_opt t_info.ops (op, TUnit) with
-    | None   -> invalid()
-    | Some o ->
+    match best_op_match t_info.ops op TUnit with
+    | None  
+    | Some [] -> invalid()
+    | Some (_ :: _ :: _) -> push_err_ret (Msg ("Ambiguous unary operation '" ^ Token.string_of_op op ^ "' for " ^ string_of_t e.typ ctx)) e.span ctx
+    | Some [o] ->
       match o.impl with
+      | ImplBuiltin   -> TELUnOp (op, e), bind_generics_from [e.typ] o.res
       | ImplMethod id -> assert false
-      | ImplBuiltin   -> TELUnOp (op, e), bind_generic_types_opt e.typ o.res ctx
 
 and typecheck_addr e ctx =
-  let e = typecheck_expr e ctx in
-  if e.typ = Prim.void_t then push_err_ret (Msg "Cannot get address of void") e.span ctx else
   if not (is_lvalue e) then push_err_ret (Msg "Expression must be an lvalue") e.span ctx else
   let t =
-    if not (has_tid e.typ) then Prim.ptr_t e.typ else
-    match Hashtbl.find_opt (get_tinfo e.typ ctx).ops (BAnd, TUnit) with
-    | None   -> Prim.ptr_t e.typ
-    | Some e ->
+    if not (has_tid e.typ) then Some (Prim.ptr_wrap e.typ) else
+    match best_op_match (get_tinfo e.typ ctx).ops BAnd TUnit with
+    | Some []
+    | None   -> Some (Prim.ptr_wrap e.typ)
+    | Some (_ :: _ :: _) ->
+      push_err (Msg ("Ambiguous unary operation '" ^ Token.string_of_op BAnd ^ "' for " ^ string_of_t e.typ ctx)) e.span ctx; None
+    | Some [e] ->
       match e.impl with
       | ImplMethod id -> assert false
-      | ImplBuiltin   -> e.res
-  in TELUnOp (BAnd, e), t
+      | ImplBuiltin   -> Some e.res
+    in if t = None then err_expr else
+      TELUnOp (BAnd, e), Option.get t
   
 
 and typecheck_runop e op ctx =
   assert false
-  
+
 
 and typecheck_if c t e ctx =
-  let con = typecheck_expr c ctx in
-  let tru = typecheck_expr t ctx in
-  let els = typecheck_expr e ctx in
-  if is_err con || is_err tru || is_err els then err_expr else
-  let t1 = if tru.typ = TUnit then Prim.void_t else tru.typ in
-  let t2 = if els.typ = TUnit then Prim.void_t else els.typ in
+  let con  = typecheck_expr  c   ctx in
+  let tru  = typecheck_expr  t   ctx in
+  let els  = typecheck_expr  e   ctx in
+  let errc = catch_invalid_e con ctx in
+  let errt = catch_invalid_e tru ~func:(catch_poly_t) ctx in
+  let erre = catch_invalid_e els ~func:(catch_poly_t) ctx in
+  if errc || errt || erre then err_expr else
   match conv_type Prim.bool_t con.typ c.span ctx with
   | Error msg -> push_err_raw msg ctx; err_expr
   | Ok    c   ->
     let con = to_conv con c Prim.bool_t in
     if els.texpr = TEEmpty then TEIf (con, tru, els), Prim.void_t else
-    match join_type t1 t2 e.span ctx with
+    match join_type tru.typ els.typ e.span ctx with
     | Ok (c1, c2, t) -> TEIf (con, to_conv tru c1 t, to_conv els c2 t), t
     | Error msg      -> ctx.errors <- msg :: ctx.errors; err_expr
+
+and typecheck_while c b ctx =
+  let con  = typecheck_expr c ctx in
+  let b    = typecheck_expr b ctx in
+  if catch_invalid_e con ctx then err_expr else
+    match conv_type Prim.bool_t con.typ c.span ctx with
+    | Error msg -> push_err_raw msg ctx; err_expr
+    | Ok    c   -> TEWhile (to_conv con c Prim.bool_t, b), Prim.void_t
 
 
 and typecheck_tuple exprs ctx =
   match exprs with
-  | [x] ->
-    let e = typecheck_expr x ctx in if is_err e then err_expr else TETuple [e], e.typ
+  | [x] -> let e = typecheck_expr x ctx in if catch_invalid_e e ctx then err_expr else TETuple [e], e.typ
   | _   ->
-    let exprs = map typecheck_expr exprs ctx in
-    if List.exists is_err exprs then err_expr else TETuple exprs, TTuple (List.map (fun (e:texpr) -> e.typ) exprs)
+    let rec check_all exprs err acc_e acc_t = 
+      match exprs with
+      | []           -> if err then err_expr else TETuple (List.rev acc_e), TTuple (List.rev acc_t)
+      | head :: tail -> let e = typecheck_expr head ctx in check_all tail (catch_invalid_e e ctx || err) (e :: acc_e) (e.typ :: acc_t)
+    in check_all exprs false [] []
 
-and typecheck_call t a ctx =
-  let t = typecheck_expr t ctx in
-  if is_err t then err_expr else
-  match t.typ with
-    | TFunc (p, r) ->
-      let a = typecheck_expr a ctx in begin
-      if is_err a then err_expr else
-      match conv_type p a.typ a.span ctx with (* TODO: unpack tuples for better error span *)
-      | Error msg -> push_err_raw msg ctx; err_expr
-      | Ok    c   -> TECall (t, to_conv a c p), r
-    end
-    | _ -> push_err_ret (Msg (string_of_t t.typ ctx ^ " cannot be called")) t.span ctx
 
-and typecheck_index t i ctx =
+
+and typecheck_call target a ctx = (* REWRITE LATER *)
+  let target = typecheck_expr target ctx in
+  if catch_invalid_e target ctx then err_expr else
+  match target.typ with
+  | TFunc (p, r) ->
+    let a = typecheck_expr a ctx in
+    if catch_invalid_e a ctx then err_expr else begin
+    match conv_type p a.typ a.span ctx with (* TODO: unpack tuples for better error span *)
+    | Error msg -> push_err_raw msg ctx; err_expr
+    | Ok    c   -> TECall (target, to_conv a c p), r
+  end
+  | TPoly (g, TFunc (p, r)) ->
+    let ids = List.map (function GPTypename id -> id | _ -> assert false) g in
+    let get_generic_map p t =
+      let rec loop p a (acc: (Id.t * Ast.t) list) =
+        match p, t with
+        | [], [] -> List.rev acc
+        | [], _  -> assert false
+        | _, []  -> assert false
+        | p :: pr, t :: tr ->
+          match p, t with
+          | TID (id, _), _ when List.mem id ids && not (List.mem id (List.map fst acc)) -> loop pr tr ((id, t) :: acc)
+          | TID (id1, as1), TID (id2, as2) -> assert false
+          | _ -> assert false
+      in loop p t []
+    in
+    let a = typecheck_expr a ctx in
+    assert false
+  | _ -> push_err_ret (Msg (string_of_t target.typ ctx ^ " cannot be called")) target.span ctx
+
+and typecheck_generic target args ctx = (* REWRITE LATER *)
+  let target = typecheck_expr target ctx in
+  if catch_invalid_e ~func:(catch_void_t) target ctx then err_expr else
+  match target.typ with
+  | TPoly (p, t) ->
+    let rec bind p a acc = 
+      match p, a with
+      | [], [] -> Some (List.rev acc)
+      | [], _  -> push_err (Msg ("Too many type arguments for " ^ string_of_t target.typ ctx)) target.span ctx; None
+      | _,  [] -> push_err (Msg ("Too few type arguments for " ^ string_of_t target.typ ctx)) target.span ctx; None
+      | ph :: pr, (_, t) :: ar ->
+        match ph, t with
+        | GPTypename id, t -> bind pr ar ((id, t) :: acc)
+        | _                -> assert false
+    in
+    let args = bind p args [] in if args = None then err_expr else
+    let args = Option.get args in
+    let typ  = bind_generics_t args t in
+    TEGeneric (target, args), typ
+  | _ -> push_err_ret (Msg ("Cannot apply type arguments to " ^ string_of_t target.typ ctx)) target.span ctx
+
+and typecheck_index t i ctx = (* REDESIGN LATER *)
   let t = typecheck_expr t ctx in
   if not (has_tid t.typ) then push_err_ret (Msg (string_of_t t.typ ctx ^ " cannot be indexed")) t.span ctx else
   let i = map typecheck_expr i ctx in if List.exists is_err i then err_expr else
@@ -367,44 +504,58 @@ and typecheck_index t i ctx =
   | Some e ->
     match e.impl with
     | ImplMethod id -> assert false
-    | ImplBuiltin   -> TEIndex (t, i), bind_generic_types_opt t.typ e.res ctx
+    | ImplBuiltin   -> TEIndex (t, i), bind_generics_from [t.typ] e.res
 
-  
+
 
 and typecheck_decl span id t v ctx =
   let var_info = get_vinfo_id id ctx in
   if var_info.attrs.getter <> Id.none then typecheck_getter span var_info t v ctx else
-  if  t = TUnknown && v.expr = EEmpty then push_err_ret (Msg ("Missing type hint for global variable '" ^ var_info.name ^ "'")) span ctx else
-  if v.expr = EEmpty then TEDeclID (id, t, { texpr = TEEmpty; typ = t; span = v.span }), t else
-  let res = let old = ctx.decl in if t = TUnknown then ctx.decl <- Some id; fun () -> ctx.decl <- old in
-  let v = typecheck_expr v ctx in res(); if is_err v then err_expr else
-  if v.typ = Prim.void_t then push_err_ret (Msg ("Void in assignment")) v.span ctx else
-  if v.typ = Prim.void_t || var_info.typ = Prim.void_t then push_err_ret (Msg "Variable cannot be void") span ctx else
-  if t = TUnknown then (var_info.typ <- v.typ; TEDeclID (id, v.typ, v), v.typ) else
-  match conv_type t v.typ v.span ctx with
+  if v.expr = EEmpty && is_unknown t  then push_err_ret (Msg ("Missing type hint for variable '" ^ var_info.name ^ "'")) span ctx else
+  if v.expr = EEmpty then if catch_misused_param t then push_err_ret (Msg "") span ctx else if catch_void_t t v.span ctx then err_expr else TEDeclID (id, t, { texpr = TEEmpty; typ = t; span = v.span }), t else
+  let res = let old = ctx.decl in if is_unknown t then ctx.decl <- Some id; fun () -> ctx.decl <- old in
+  let v = typecheck_expr v ctx in res(); if catch_invalid_e ~func:(catch_void_t) v ctx then err_expr else
+  let declared = t in
+  let t =
+    match t with
+    | TPoly (p, TUnknown) -> var_info.typ <- TPoly (p, v.typ); TPoly (p, v.typ)
+    | TUnknown            -> var_info.typ <- v.typ; v.typ
+    | _                   -> t
+  in
+  if catch_misused_param t then push_err_ret (Msg "") span ctx else
+  let expected = 
+    match declared with
+    | TPoly _ -> get_poly_base t 
+    | _       -> t
+  in
+  match conv_type expected v.typ v.span ctx with
   | Error msg -> push_err_raw msg ctx; err_expr
   | Ok    c   -> TEDeclID (id, t, to_conv v c t), t
 
-and typecheck_getter span info t v ctx =
+and typecheck_getter span info t v ctx = (* REWRITE LATER *)
   if v.expr <> EEmpty then push_err_ret (Msg "Getters cannot be defined") v.span ctx else
   let func_info = get_vinfo_id info.attrs.getter ctx in
   match func_info.typ with
+  | TPoly (_, TFunc (a, r))
   | TFunc (a, r) ->
+    let p = match func_info.typ with TPoly (p, _) -> TPoly (p, r) | _ -> r in
     if a <> TUnit then push_err_ret (Msg ("Getter '" ^ func_info.name ^ "' must have no parameters")) span ctx else
     let v = { texpr = TEEmpty; typ = t; span = v.span } in
-    if t = TUnknown then (info.typ <- r; TEDeclID (info.id, r, v), r) else
-    if r <> t then push_err_ret (Should_be (string_of_t r ctx, string_of_t t ctx)) span ctx else
+    let t = if is_unknown t then (info.typ <- p; p) else t in
+    if r <> (get_poly_base t) then push_err_ret (Should_be (string_of_t r ctx, string_of_t t ctx)) span ctx else
     TEDeclID (info.id, r, v), r
   | _ -> push_err_ret (Msg ("Getter '" ^ func_info.name ^ "' must be a function")) span ctx
 
 and typecheck_lambda p t b ctx =
-  let r = match t with TFunc (_, r) -> r | _ -> assert false in
+  let r = get_func_return t in
   let old = ctx.ret in
   let p = map typecheck_param p ctx in
   ctx.ret <- Some r;
   let has_return = check_return b in
   let body = typecheck_expr b ctx in
+  let r = if Option.get ctx.ret = TUnknown then Prim.void_t else Option.get ctx.ret in
   ctx.ret <- old;
+  let t = infer_func_return t r in
   if r <> Prim.void_t && not has_return then push_err_ret (Msg ("Missing " ^ string_of_t r ctx ^ " return")) (get_last_span b) ctx else
   TELambda (p, t, body), t
 
@@ -430,15 +581,16 @@ and get_last_span b =
 and typecheck_block stmts ctx =
   let stmts = map typecheck_stmt stmts ctx in
   match stmts with
-  | [] -> TEBlock [],    TUnit
-  | _  -> TEBlock stmts, (stmts |> List.rev |> List.hd).typ
+  | [] -> TEBlock [], Prim.void_t
+  | _  -> let e = match (stmts |> List.rev |> List.hd).tstmt with TSExpr e -> e in if is_err e then err_expr else TEBlock stmts, e.typ
 
 and typecheck_ret e s ctx =
   let e = typecheck_expr e ctx in
   if is_err e then err_expr else
   match ctx.ret with
   | None                        -> push_err_ret (Msg "Return outside of function") s ctx
-  | Some t when t = Prim.void_t -> if e.texpr <> TEEmpty then push_err_ret (Msg "Cannot return a value from a void function") e.span ctx else TEReturn e, e.typ
+  | Some TUnknown               -> if e.typ = TUnit then (ctx.ret <- Some Prim.void_t; TEReturn e, e.typ) else (ctx.ret <- Some e.typ; TEReturn e, e.typ)
+  | Some t when t = Prim.void_t -> if e.texpr <> TEEmpty then push_err_ret (Msg "Cannot return a value from a void function") e.span ctx else TEReturn e, Prim.void_t
   | Some t when e.typ = TUnit   -> push_err_ret (Msg ("Empty return in " ^ string_of_t t ctx ^ " function")) (Span.stop s) ctx
   | Some t                      ->
     match conv_type t e.typ e.span ctx with
@@ -454,7 +606,7 @@ let typecheck_item item ctx =
   let titem =
     match item.item with
     | IFunc (_, p, t, b) ->
-      let r = match t with TFunc (_, r) -> r | _ -> assert false in
+      let r = get_func_return t in
       let p = map typecheck_param p ctx in
       ctx.ret <- Some r;
       let var_info = get_vinfo_id item.id ctx in
@@ -473,12 +625,16 @@ let typecheck_item item ctx =
 
 let typecheck_main id ctx =
   let info = get_vinfo_id id ctx in
-  let p, r = match info.typ with TFunc (p, r) -> p, r | _ -> assert false in
-  match p, r with
-  | TUnit, r when r = Prim.int_t || r = Prim.void_t -> id
-  | TTuple _, _                                     -> push_err (Msg "Main function must have no parameters") info.loc.span ctx; Id.none
-  | _                                               -> push_err (Msg ("Main function must return either " ^ Prim.void_name ^ " or " ^ Prim.int_name)) info.loc.span ctx; Id.none
-  
+  match info.typ with
+  | TPoly _      -> push_err (Msg "Main function must have no type parameters") ((Option.get info.loc).span) ctx; Id.none
+  | TFunc (p, r) -> begin
+    match p, r with
+    | TUnit, r when r = Prim.int_t || r = Prim.void_t -> id
+    | TTuple _, _                                     -> push_err (Msg "Main function must have no parameters") (Option.get info.loc).span ctx; Id.none
+    | _                                               -> push_err (Msg ("Main function must return either " ^ Prim.void_name ^ " or " ^ Prim.int_name)) (Option.get info.loc).span ctx; Id.none
+  end
+  | _ -> assert false
+
 
 let typecheck_module (m:modul) ctx:tmodule =
   let items = map typecheck_item m.items ctx in

@@ -20,6 +20,7 @@ and stmt =
 | CppSDecl   of decl_info
 | CppSBlock  of stmt list
 | CppSIf     of expr * stmt * stmt
+| CppSWhile  of expr * stmt
 
 and expr =
 | CppEEmpty
@@ -28,7 +29,7 @@ and expr =
 | CppEBinOp    of expr * op * expr
 | CppELUnOp    of op * expr
 | CppETuple    of expr list * t
-| CppECall     of expr * expr list
+| CppECall     of expr * t list * expr list
 | CppEIndex    of expr * expr list
 | CppELambda   of lambda_info
 | CppEBlock    of stmt list
@@ -38,6 +39,7 @@ and expr =
 | CppERCast    of t * expr
 | CppEReturn   of expr * t
 | CppETupleAcc of expr * int
+| CppESizeOf   of t
 
 and lambda_info = { ret: t; params: param list; body: stmt list } 
 and decl_info   = { name: string; typ: t; value: expr }
@@ -45,7 +47,10 @@ and decl_info   = { name: string; typ: t; value: expr }
 type item =
 | CppIVar  of decl_info
 | CppIFunc of func_info
-and func_info = { name: string; ret: t; params: param list; body: stmt list }
+and func_info = { name: string; ret: t; generics: generic_params list; params: param list; body: stmt list }
+
+and generic_params =
+| CppGPTypename of string
 
 type header = { path: string; std: bool }
 type modul = { name: string; items: item list; headers: header list; main: item option }
